@@ -22,37 +22,64 @@ router = Router()
 
 
 # ─────────────────────────────────────────────
-# Состояния FSM (машина состояний)
-# Определяет на каком шаге диалога находится пользователь
+# Состояния FSM
 # ─────────────────────────────────────────────
 class SearchStates(StatesGroup):
-    waiting_name = State()     # ждём название организации
-    waiting_address = State()  # ждём адрес
+    waiting_name = State()
+    waiting_address = State()
 
 
 # ─────────────────────────────────────────────
-# /start — приветствие и выбор нозологии
+# Вспомогательная функция: начать новый поиск
+# Отправляет НОВОЕ сообщение — не трогает предыдущее
+# ─────────────────────────────────────────────
+async def start_new_search(target, state: FSMContext, nosology: str | None):
+    """
+    target — это Message или CallbackQuery.message
+    Всегда отправляет НОВОЕ сообщение, чтобы результат поиска остался в диалоге.
+    """
+    if not nosology:
+        await target.answer(
+            "Выбери нозологию:",
+            reply_markup=nosology_keyboard()
+        )
+        return
+
+    await state.set_state(SearchStates.waiting_name)
+    nosology_names = {
+        "wheelchair": "Колясочник ♿",
+        "blind": "Слабовидящий 👁",
+        "deaf": "Слабослышащий 👂"
+    }
+    await target.answer(
+        f"Твоя нозология: <b>{nosology_names.get(nosology, nosology)}</b>\n\n"
+        f"Введи <b>название</b> организации, которую хочешь посетить.\n"
+        f"Например: <i>Сбербанк</i>, <i>Сбер</i>, <i>Аптека Невис</i>",
+        parse_mode="HTML"
+    )
+
+
+# ─────────────────────────────────────────────
+# /start
 # ─────────────────────────────────────────────
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()  # сбросить состояние если было
+    await state.clear()
     async with AsyncSessionLocal() as session:
         await get_or_create_user(
             session,
             telegram_id=message.from_user.id,
             username=message.from_user.username
         )
-
     await message.answer(
         "👋 Привет! Я помогу найти доступные места в Санкт-Петербурге.\n\n"
-        "Сначала выбери свою нозологию — это нужно, чтобы я знал, "
-        "какие условия искать для тебя:",
+        "Сначала выбери свою нозологию:",
         reply_markup=nosology_keyboard()
     )
 
 
 # ─────────────────────────────────────────────
-# /help — справка
+# /help
 # ─────────────────────────────────────────────
 @router.message(Command("help"))
 async def cmd_help(message: Message):
@@ -60,14 +87,16 @@ async def cmd_help(message: Message):
         "ℹ️ <b>Как пользоваться ботом:</b>\n\n"
         "1️⃣ Выбери нозологию через /start\n"
         "2️⃣ Введи название нужной организации\n"
-        "3️⃣ Введи адрес (улица и номер дома)\n"
+        "   (можно сокращённо: <i>Сбер</i>, <i>Пятёрка</i>)\n"
+        "3️⃣ Введи адрес\n"
+        "   (любой формат: <i>Невский 45</i>, <i>Невский проспект, 45</i>)\n"
         "4️⃣ Бот проверит, адаптировано ли место\n"
         "5️⃣ Если нет — предложит альтернативы\n\n"
         "📋 <b>Команды:</b>\n"
         "/start — начать заново\n"
-        "/help — эта справка\n"
+        "/search — начать поиск\n"
         "/nosology — сменить нозологию\n"
-        "/search — начать поиск",
+        "/help — эта справка",
         parse_mode="HTML"
     )
 
@@ -78,43 +107,28 @@ async def cmd_help(message: Message):
 @router.message(Command("nosology"))
 async def cmd_nosology(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(
-        "Выбери нозологию:",
-        reply_markup=nosology_keyboard()
-    )
+    await message.answer("Выбери нозологию:", reply_markup=nosology_keyboard())
 
 
 # ─────────────────────────────────────────────
-# /search — начать поиск (если нозология уже выбрана)
+# /search — начать поиск
 # ─────────────────────────────────────────────
 @router.message(Command("search"))
 async def cmd_search(message: Message, state: FSMContext):
     async with AsyncSessionLocal() as session:
         nosology = await get_user_nosology(session, message.from_user.id)
-
     if not nosology:
-        await message.answer(
-            "Сначала выбери нозологию:",
-            reply_markup=nosology_keyboard()
-        )
+        await message.answer("Сначала выбери нозологию:", reply_markup=nosology_keyboard())
         return
-
-    await state.set_state(SearchStates.waiting_name)
-    nosology_names = {"wheelchair": "колясочник ♿", "blind": "слабовидящий 👁", "deaf": "слабослышащий 👂"}
-    await message.answer(
-        f"Твоя нозология: <b>{nosology_names.get(nosology, nosology)}</b>\n\n"
-        f"Введи <b>название</b> организации, которую хочешь посетить.\n"
-        f"Например: <i>Сбербанк</i> или <i>Аптека Невис</i>",
-        parse_mode="HTML"
-    )
+    await start_new_search(message, state, nosology)
 
 
 # ─────────────────────────────────────────────
-# Callback: пользователь выбрал нозологию
+# Callback: выбор нозологии
 # ─────────────────────────────────────────────
 @router.callback_query(F.data.startswith("nosology:"))
 async def cb_nosology(callback: CallbackQuery, state: FSMContext):
-    nosology = callback.data.split(":")[1]  # "wheelchair" / "blind" / "deaf"
+    nosology = callback.data.split(":")[1]
 
     async with AsyncSessionLocal() as session:
         await get_or_create_user(
@@ -129,13 +143,20 @@ async def cb_nosology(callback: CallbackQuery, state: FSMContext):
         "blind": "Слабовидящий 👁",
         "deaf": "Слабослышащий 👂"
     }
+
+    # Редактируем сообщение с кнопками нозологий (заменяем на подтверждение)
     await callback.message.edit_text(
-        f"✅ Нозология сохранена: <b>{nosology_names[nosology]}</b>\n\n"
-        f"Теперь введи <b>название</b> организации, которую хочешь посетить.\n"
-        f"Например: <i>Сбербанк</i> или <i>Кофе Хауз</i>",
+        f"✅ Нозология сохранена: <b>{nosology_names[nosology]}</b>",
         parse_mode="HTML"
     )
+
+    # Новый поиск — ОТДЕЛЬНЫМ сообщением
     await state.set_state(SearchStates.waiting_name)
+    await callback.message.answer(
+        f"Введи <b>название</b> организации, которую хочешь посетить.\n"
+        f"Например: <i>Сбербанк</i>, <i>Сбер</i>, <i>Аптека Невис</i>",
+        parse_mode="HTML"
+    )
     await callback.answer()
 
 
@@ -145,7 +166,8 @@ async def cb_nosology(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "change_nosology")
 async def cb_change_nosology(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.edit_text(
+    # Отправляем НОВОЕ сообщение — результат предыдущего поиска остаётся
+    await callback.message.answer(
         "Выбери новую нозологию:",
         reply_markup=nosology_keyboard()
     )
@@ -154,70 +176,68 @@ async def cb_change_nosology(callback: CallbackQuery, state: FSMContext):
 
 # ─────────────────────────────────────────────
 # Callback: новый поиск
+# КЛЮЧЕВОЕ ИЗМЕНЕНИЕ: отправляем НОВОЕ сообщение,
+# НЕ редактируем старое — результат поиска остаётся в диалоге
 # ─────────────────────────────────────────────
 @router.callback_query(F.data == "new_search")
 async def cb_new_search(callback: CallbackQuery, state: FSMContext):
     async with AsyncSessionLocal() as session:
         nosology = await get_user_nosology(session, callback.from_user.id)
 
-    if not nosology:
-        await callback.message.edit_text(
-            "Выбери нозологию:",
-            reply_markup=nosology_keyboard()
-        )
-        await callback.answer()
-        return
+    # Убираем кнопки со старого сообщения, но текст результата ОСТАВЛЯЕМ
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass  # Если не удалось убрать кнопки — не страшно
 
-    await state.set_state(SearchStates.waiting_name)
-    await callback.message.edit_text(
-        "Введи <b>название</b> организации:",
-        parse_mode="HTML"
-    )
+    # Новый поиск — отдельным сообщением ниже
+    await start_new_search(callback.message, state, nosology)
     await callback.answer()
 
 
 # ─────────────────────────────────────────────
-# FSM Шаг 1: получили название организации
+# FSM Шаг 1: пользователь ввёл название
 # ─────────────────────────────────────────────
 @router.message(SearchStates.waiting_name)
 async def got_name(message: Message, state: FSMContext):
     name = message.text.strip()
     if len(name) < 2:
-        await message.answer("Название слишком короткое. Введи ещё раз:")
+        await message.answer("Название слишком короткое. Попробуй ещё раз:")
         return
 
-    # Сохраняем название в состоянии FSM
     await state.update_data(org_name=name)
     await state.set_state(SearchStates.waiting_address)
 
     await message.answer(
         f"🏢 Ищем: <b>{name}</b>\n\n"
         f"Теперь введи <b>адрес</b> — улицу и номер дома.\n"
-        f"Например: <i>Невский проспект, 45</i> или <i>Литейный пр., 26</i>",
+        f"Можно в любом формате:\n"
+        f"<i>Невский 45</i>\n"
+        f"<i>Невский проспект, 45</i>\n"
+        f"<i>Невский пр. 45</i>",
         parse_mode="HTML"
     )
 
 
 # ─────────────────────────────────────────────
-# FSM Шаг 2: получили адрес → ищем в базе
+# FSM Шаг 2: пользователь ввёл адрес → поиск
 # ─────────────────────────────────────────────
 @router.message(SearchStates.waiting_address)
 async def got_address(message: Message, state: FSMContext):
     address = message.text.strip()
-    if len(address) < 3:
-        await message.answer("Адрес слишком короткий. Введи ещё раз:")
+    if len(address) < 2:
+        await message.answer("Адрес слишком короткий. Попробуй ещё раз:")
         return
 
     data = await state.get_data()
     org_name = data.get("org_name", "")
     await state.clear()
 
-    # Сообщаем что ищем
     searching_msg = await message.answer("🔍 Ищу в базе данных...")
 
     async with AsyncSessionLocal() as session:
-        # Получаем нозологию пользователя
         nosology = await get_user_nosology(session, message.from_user.id)
+
         if not nosology:
             await searching_msg.edit_text(
                 "❗ Сначала выбери нозологию:",
@@ -225,37 +245,32 @@ async def got_address(message: Message, state: FSMContext):
             )
             return
 
-        # Ищем место в базе
         place = await find_place(session, org_name, address)
 
         if not place:
-            # Место не найдено в базе
             await searching_msg.edit_text(
-                f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе данных.\n\n"
-                f"Возможные причины:\n"
-                f"• Место ещё не добавлено в базу\n"
-                f"• Попробуй сократить название (например, просто <i>Сбербанк</i>)\n"
-                f"• Проверь адрес — только улица и номер дома",
+                f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе.\n\n"
+                f"<b>Советы:</b>\n"
+                f"• Сократи название: просто <i>Сбербанк</i> или <i>Сбер</i>\n"
+                f"• Адрес: только улица и номер, например <i>Невский 45</i>\n"
+                f"• Убедись, что место есть в базе",
                 parse_mode="HTML",
                 reply_markup=new_search_keyboard()
             )
             return
 
-        # Место найдено — проверяем адаптацию
         adapted = is_adapted(place, nosology)
         card_text = format_place_card(place, nosology, adapted)
 
         if adapted:
-            # ✅ Место адаптировано — показываем маршрут
             await searching_msg.edit_text(
                 card_text,
                 parse_mode="HTML",
                 reply_markup=route_keyboard(place["lat"], place["lon"], place["name"])
             )
         else:
-            # ❌ Место не адаптировано — предлагаем альтернативы
             await searching_msg.edit_text(
-                card_text + "\n\n⬇️ Выбери, что хочешь найти вместо этого:",
+                card_text + "\n\n⬇️ Что хочешь найти вместо этого?",
                 parse_mode="HTML",
                 reply_markup=alternatives_keyboard(
                     chain_id=place["chain_id"] or 0,
@@ -267,26 +282,29 @@ async def got_address(message: Message, state: FSMContext):
 
 
 # ─────────────────────────────────────────────
-# Callback: пользователь выбрал тип альтернативы
+# Callback: выбор типа альтернативы
 # ─────────────────────────────────────────────
 @router.callback_query(F.data.startswith("alt:"))
 async def cb_alternatives(callback: CallbackQuery):
     parts = callback.data.split(":")
-    # Формат: alt:chain:chain_id:category:lat:lon
-    #      или alt:any:chain_id:category:lat:lon
-    alt_type = parts[1]       # "chain" или "any"
+    alt_type = parts[1]
     chain_id = int(parts[2])
     category = parts[3]
     lat = float(parts[4])
     lon = float(parts[5])
 
-    await callback.message.edit_text("🔍 Ищу альтернативы...")
+    # Убираем кнопки с карточки найденного места — результат остаётся
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    searching_msg = await callback.message.answer("🔍 Ищу альтернативы...")
 
     async with AsyncSessionLocal() as session:
         nosology = await get_user_nosology(session, callback.from_user.id)
 
         if alt_type == "chain" and chain_id > 0:
-            # Ищем другой филиал той же сети
             places = await find_nearest_same_chain(
                 session=session,
                 chain_id=chain_id,
@@ -298,7 +316,6 @@ async def cb_alternatives(callback: CallbackQuery):
             )
             header = "🏢 Ближайшие адаптированные филиалы этой сети:"
         else:
-            # Ищем любое ближайшее место в той же категории
             places = await find_nearest_any(
                 session=session,
                 category=category,
@@ -317,22 +334,25 @@ async def cb_alternatives(callback: CallbackQuery):
             header = f"📍 Ближайшие адаптированные {category_names.get(category, 'места')}:"
 
     if not places:
-        await callback.message.edit_text(
-            "😔 К сожалению, не нашёл подходящих альтернатив в базе.\n\n"
-            "Попробуй расширить поиск или добавь место через /start",
+        await searching_msg.edit_text(
+            "😔 Подходящих альтернатив в базе не нашлось.",
             reply_markup=new_search_keyboard()
         )
         await callback.answer()
         return
 
-    nosology_labels = {"wheelchair": "колясочников ♿", "blind": "слабовидящих 👁", "deaf": "слабослышащих 👂"}
+    nosology_labels = {
+        "wheelchair": "колясочников ♿",
+        "blind": "слабовидящих 👁",
+        "deaf": "слабослышащих 👂"
+    }
 
-    text = f"{header}\n_(адаптированы для {nosology_labels.get(nosology, nosology)})_\n\n"
+    text = f"{header}\n<i>(адаптированы для {nosology_labels.get(nosology, nosology)})</i>\n\n"
     for i, p in enumerate(places, 1):
         text += f"{i}. <b>{p['name']}</b>\n   {p['address']}\n   📏 {p['distance_km']:.1f} км\n\n"
     text += "Нажми на место, чтобы построить маршрут:"
 
-    await callback.message.edit_text(
+    await searching_msg.edit_text(
         text,
         parse_mode="HTML",
         reply_markup=places_list_keyboard(places)
@@ -346,7 +366,6 @@ async def cb_alternatives(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("show_route:"))
 async def cb_show_route(callback: CallbackQuery):
     parts = callback.data.split(":")
-    # Формат: show_route:lat:lon:place_id
     dest_lat = float(parts[1])
     dest_lon = float(parts[2])
     place_id = int(parts[3])
@@ -368,6 +387,12 @@ async def cb_show_route(callback: CallbackQuery):
 
     place_obj, acc_obj, chain_obj = row
 
+    # Убираем список с кнопками — он остаётся текстом
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
     text = (
         f"🏢 <b>{place_obj.name}</b>\n"
         f"📮 {place_obj.address}\n"
@@ -376,7 +401,8 @@ async def cb_show_route(callback: CallbackQuery):
     if acc_obj.notes:
         text += f"\n💬 {acc_obj.notes}\n"
 
-    await callback.message.edit_text(
+    # Карточка с маршрутом — новым сообщением
+    await callback.message.answer(
         text,
         parse_mode="HTML",
         reply_markup=route_keyboard(dest_lat, dest_lon, place_obj.name)
