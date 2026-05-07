@@ -263,6 +263,9 @@ async def find_place(session: AsyncSession, name_query: str, address_query: str)
     street_name = extract_street_name(addr_tokens)
     house_number = extract_house_number(addr_tokens)
 
+    # ВРЕМЕННО — удалить после отладки
+    print(f"DEBUG: tokens={addr_tokens}, street='{street_name}', house='{house_number}'")
+
     # Получаем ВСЕ места из базы с их доступностью
     result = await session.execute(
         select(Place, Accessibility, Chain)
