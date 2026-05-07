@@ -10,7 +10,8 @@ from db.base import AsyncSessionLocal
 from services.recommender import (
     get_or_create_user, save_nosology, get_user_nosology,
     find_place, is_adapted, find_nearest_same_chain,
-    find_nearest_any, format_place_card
+    find_nearest_any, format_place_card,
+    normalize_address, find_nearest_by_name, geocode_address
 )
 from bot.keyboards import (
     nosology_keyboard, alternatives_keyboard,
@@ -76,10 +77,7 @@ async def cmd_start(message: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=main_menu_keyboard()
     )
-    await message.answer(
-        "Кто ты?",
-        reply_markup=nosology_keyboard()
-    )
+    
 
 
 # ─────────────────────────────────────────────
@@ -263,15 +261,38 @@ async def got_address(message: Message, state: FSMContext):
         place = await find_place(session, org_name, address)
 
         if not place:
-            await searching_msg.edit_text(
-                f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе.\n\n"
-                f"<b>Советы:</b>\n"
-                f"• Сократи название: <i>Сбербанк</i> → <i>Сбер</i>\n"
-                f"• Адрес: только улица и номер — <i>Невский 45</i>\n"
-                f"• Убедись, что место добавлено в базу",
-                parse_mode="HTML",
-                reply_markup=new_search_keyboard()
-            )
+            # Адрес не найден точно — но попробуем найти филиалы этой сети рядом
+            async with AsyncSessionLocal() as session2:
+                nosology2 = await get_user_nosology(session2, message.from_user.id)
+                user_lat, user_lon = await geocode_address(address)
+                nearby = []
+                if user_lat and user_lon:
+                    nearby = await find_nearest_by_name(
+                        session2, org_name, nosology2, user_lat, user_lon, limit=3
+                    )
+
+            if nearby:
+                text = (
+                    f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе.\n\n"
+                    f"Но нашёл ближайшие <b>{org_name}</b> рядом:\n\n"
+                )
+                for i, p in enumerate(nearby, 1):
+                    text += f"{i}. <b>{p['name']}</b>\n   {p['address']}\n   📏 {p['distance_km']:.1f} км\n\n"
+                text += "Нажми на место, чтобы построить маршрут:"
+                await searching_msg.edit_text(
+                    text, parse_mode="HTML",
+                    reply_markup=places_list_keyboard(nearby)
+                )
+            else:
+                await searching_msg.edit_text(
+                    f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе.\n\n"
+                    f"<b>Советы:</b>\n"
+                    f"• Проверь адрес — возможно номер дома другой\n"
+                    f"• Сократи название: <i>Сбербанк</i> → <i>Сбер</i>\n"
+                    f"• Убедись, что место добавлено в базу",
+                    parse_mode="HTML",
+                    reply_markup=new_search_keyboard()
+                )
             return
 
         adapted = is_adapted(place, nosology)
