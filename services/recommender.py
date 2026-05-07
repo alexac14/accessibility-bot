@@ -1,6 +1,6 @@
 # services/recommender.py
 # Логика поиска и рекомендаций с умным распознаванием адресов и названий
-from sqlalchemy import select, and_, func, or_
+
 import math
 import re
 from sqlalchemy import select, and_, func, or_
@@ -13,7 +13,6 @@ from db.models import Place, Accessibility, Chain, User
 # СЛОВАРИ НОРМАЛИЗАЦИИ
 # ─────────────────────────────────────────────
 
-# Сокращения улиц: что пользователь пишет → что хранится в базе
 STREET_ABBREVIATIONS = {
     "проспект": "пр.",
     "пр-т":     "пр.",
@@ -39,13 +38,13 @@ STREET_ABBREVIATIONS = {
     "аллея":    "ал.",
 }
 
-# Сокращения организаций: неполное название → что искать в базе
 ORG_ALIASES = {
     "сбер":          "сбербанк",
     "сбербанк":      "сбербанк",
     "пятак":         "пятёрочка",
     "пятёрка":       "пятёрочка",
     "пятерка":       "пятёрочка",
+    "пятерочка":     "пятёрочка",
     "магнит":        "магнит",
     "перекрёсток":   "перекрёсток",
     "перекресток":   "перекрёсток",
@@ -59,7 +58,6 @@ ORG_ALIASES = {
     "кфс":           "kfc",
     "мфц":           "мфц",
     "мвд":           "мвд",
-    "сзту":          "сзту",
     "невис":         "аптека невис",
     "аптека невис":  "аптека невис",
     "кофехауз":      "кофе хауз",
@@ -71,6 +69,36 @@ ORG_ALIASES = {
     "park inn":      "park inn",
     "паркинн":       "park inn",
     "мариинская":    "мариинская больница",
+    "озерки":        "озерки",
+    "дикси":         "дикси",
+    "ашан":          "ашан",
+    "метро":         "metro",
+    "metro":         "metro",
+}
+
+# Числительные: цифрой ↔ словом
+# Нужен чтобы "2-й муринский" находил "второй муринский" и наоборот
+ORDINAL_MAP = {
+    "1-й": "первый",   "1-я": "первая",   "1-е": "первое",
+    "2-й": "второй",   "2-я": "вторая",   "2-е": "второе",
+    "3-й": "третий",   "3-я": "третья",   "3-е": "третье",
+    "4-й": "четвёртый","4-я": "четвёртая","4-е": "четвёртое",
+    "5-й": "пятый",    "5-я": "пятая",    "5-е": "пятое",
+    "6-й": "шестой",   "6-я": "шестая",   "6-е": "шестое",
+    "7-й": "седьмой",  "7-я": "седьмая",  "7-е": "седьмое",
+    "8-й": "восьмой",  "8-я": "восьмая",  "8-е": "восьмое",
+    "9-й": "девятый",  "9-я": "девятая",  "9-е": "девятое",
+    "10-й": "десятый", "10-я": "десятая", "10-е": "десятое",
+    "первый": "1-й",   "первая": "1-я",   "первое": "1-е",
+    "второй": "2-й",   "вторая": "2-я",   "второе": "2-е",
+    "третий": "3-й",   "третья": "3-я",   "третье": "3-е",
+    "четвёртый": "4-й","четвёртая": "4-я","четвёртое": "4-е",
+    "пятый": "5-й",    "пятая": "5-я",    "пятое": "5-е",
+    "шестой": "6-й",   "шестая": "6-я",   "шестое": "6-е",
+    "седьмой": "7-й",  "седьмая": "7-я",  "седьмое": "7-е",
+    "восьмой": "8-й",  "восьмая": "8-я",  "восьмое": "8-е",
+    "девятый": "9-й",  "девятая": "9-я",  "девятое": "9-е",
+    "десятый": "10-й", "десятая": "10-я", "десятое": "10-е",
 }
 
 
@@ -78,34 +106,32 @@ ORG_ALIASES = {
 # НОРМАЛИЗАЦИЯ ТЕКСТА
 # ─────────────────────────────────────────────
 
+def normalize_yo(text: str) -> str:
+    """Заменяет ё→е для универсального сравнения строк."""
+    return text.replace('ё', 'е')
+
+
 def normalize_name(raw: str) -> str:
     """
-    Приводит название организации к нормализованному виду для поиска.
-    'Сбер' → 'сбербанк'
-    'Кофехауз' → 'кофе хауз'
+    Приводит название организации к нормализованному виду.
+    'Сбер' → 'сбербанк', 'Пятерочка' → 'пятёрочка'
     """
     cleaned = raw.strip().lower()
-    # Убираем лишние пробелы
     cleaned = re.sub(r'\s+', ' ', cleaned)
-    # Проверяем алиасы
     return ORG_ALIASES.get(cleaned, cleaned)
 
 
 def normalize_address(raw: str) -> list[str]:
     """
-    Из одного введённого адреса генерирует несколько вариантов для поиска.
-    'Невский проспект 45' → ['невский', 'пр.', '45']
+    Разбивает адрес на токены, заменяя полные слова сокращениями.
     '2-й Муринский проспект 10' → ['2-й', 'муринский', 'пр.', '10']
-    Возвращает список ключевых токенов.
     """
     text = raw.strip().lower()
     text = re.sub(r'[,]+', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
 
-    tokens = text.split()
     result_tokens = []
-
-    for token in tokens:
+    for token in text.split():
         token_clean = token.rstrip('.')
         if token_clean in STREET_ABBREVIATIONS:
             result_tokens.append(STREET_ABBREVIATIONS[token_clean])
@@ -115,59 +141,9 @@ def normalize_address(raw: str) -> list[str]:
     return result_tokens
 
 
-# Словарь: числительные цифрой → словом и обратно
-# Нужен чтобы "2-й муринский" находил "второй муринский" и наоборот
-ORDINAL_MAP = {
-    "1-й": "первый",  "1-я": "первая",  "1-е": "первое",
-    "2-й": "второй",  "2-я": "вторая",  "2-е": "второе",
-    "3-й": "третий",  "3-я": "третья",  "3-е": "третье",
-    "4-й": "четвёртый","4-я":"четвёртая","4-е":"четвёртое",
-    "5-й": "пятый",   "5-я": "пятая",   "5-е": "пятое",
-    "6-й": "шестой",  "6-я": "шестая",  "6-е": "шестое",
-    "7-й": "седьмой", "7-я": "седьмая", "7-е": "седьмое",
-    "8-й": "восьмой", "8-я": "восьмая", "8-е": "восьмое",
-    "9-й": "девятый", "9-я": "девятая", "9-е": "девятое",
-    "10-й":"десятый", "10-я":"десятая", "10-е":"десятое",
-    # Обратный маппинг — словом → цифрой
-    "первый": "1-й",  "первая": "1-я",  "первое": "1-е",
-    "второй": "2-й",  "вторая": "2-я",  "второе": "2-е",
-    "третий": "3-й",  "третья": "3-я",  "третье": "3-е",
-    "четвёртый":"4-й","четвёртая":"4-я","четвёртое":"4-е",
-    "пятый":  "5-й",  "пятая":  "5-я",  "пятое":  "5-е",
-    "шестой": "6-й",  "шестая": "6-я",  "шестое": "6-е",
-    "седьмой":"7-й",  "седьмая":"7-я",  "седьмое":"7-е",
-    "восьмой":"8-й",  "восьмая":"8-я",  "восьмое":"8-е",
-    "девятый":"9-й",  "девятая":"9-я",  "девятое":"9-е",
-    "десятый":"10-й", "десятая":"10-я", "десятое":"10-е",
-}
-
-
-def get_address_variants(raw: str) -> list[str]:
-    """
-    Возвращает список вариантов адреса для поиска.
-    '2-й муринский' → ['2-й муринский', 'второй муринский']
-    'второй муринский' → ['второй муринский', '2-й муринский']
-    """
-    text = raw.strip().lower()
-    text = re.sub(r'[,]+', ' ', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    variants = [text]
-
-    # Заменяем все числительные на альтернативную форму
-    alt = text
-    for word, replacement in ORDINAL_MAP.items():
-        if word in alt:
-            alt = alt.replace(word, replacement)
-
-    if alt != text:
-        variants.append(alt)
-
-    return variants
-
-
 def extract_street_name(tokens: list[str]) -> str:
     """
-    Из токенов адреса вытаскивает только название улицы.
+    Извлекает название улицы из токенов (без типа улицы и номера дома).
     ['2-й', 'муринский', 'пр.', '10'] → '2-й муринский'
     ['невский', 'пр.', '45'] → 'невский'
     """
@@ -179,7 +155,8 @@ def extract_street_name(tokens: list[str]) -> str:
         t = token.rstrip('.')
         if t in street_type_words:
             continue
-        # Пропускаем обычные номера домов: 45, 45а, 45к1
+        # Пропускаем номера домов: 45, 45а, 45к1
+        # НО оставляем порядковые числительные: 2-й, 3-я
         if re.match(r'^\d+([а-яa-z]|к\d+|\/\d+)?$', t):
             continue
         street_words.append(t)
@@ -189,13 +166,11 @@ def extract_street_name(tokens: list[str]) -> str:
 
 def extract_house_number(tokens: list[str]) -> str | None:
     """
-    Вытаскивает номер дома из токенов.
-    Важно: '2-й' НЕ является номером дома — это порядковое числительное.
+    Извлекает номер дома из токенов.
     ['2-й', 'муринский', 'пр.', '10'] → '10'
+    Токены вида '2-й' НЕ считаются номером дома.
     """
     for token in tokens:
-        # Только чистые числа со стандартными суффиксами
-        # НЕ берём токены вида '2-й', '3-я' — они часть названия улицы
         if re.match(r'^\d+([а-яa-z]|к\d+|\/\d+)?$', token):
             return token
     return None
@@ -248,22 +223,15 @@ async def get_user_nosology(session: AsyncSession, telegram_id: int) -> str | No
 
 async def find_place(session: AsyncSession, name_query: str, address_query: str) -> dict | None:
     """
-    Ищет место по названию и адресу с несколькими стратегиями:
-    1. Точное совпадение (нормализованное)
-    2. По названию улицы + номеру дома
-    3. Только по названию улицы (если номер не распознан)
-    4. Fuzzy: только название организации + улица без номера
-    Возвращает лучший результат или None.
+    Ищет место по названию и адресу.
+    Использует систему очков (score): побеждает место с наибольшим score.
+    Учитывает: сокращения названий, букву ё, порядковые числительные.
     """
-    # Нормализуем название организации
-    norm_name = normalize_name(name_query)
-
-    # Нормализуем адрес в токены
-    addr_tokens = normalize_address(address_query)
-    street_name = extract_street_name(addr_tokens)
+    norm_name    = normalize_name(name_query)
+    addr_tokens  = normalize_address(address_query)
+    street_name  = extract_street_name(addr_tokens)
     house_number = extract_house_number(addr_tokens)
 
-    # Получаем ВСЕ места из базы с их доступностью
     result = await session.execute(
         select(Place, Accessibility, Chain)
         .join(Accessibility, Place.id == Accessibility.place_id)
@@ -274,7 +242,6 @@ async def find_place(session: AsyncSession, name_query: str, address_query: str)
     if not all_rows:
         return None
 
-    # Оцениваем каждое место — считаем score совпадения
     candidates = []
     for place, acc, chain in all_rows:
         score = _score_match(
@@ -292,7 +259,6 @@ async def find_place(session: AsyncSession, name_query: str, address_query: str)
     if not candidates:
         return None
 
-    # Берём место с наибольшим score
     candidates.sort(key=lambda x: x[0], reverse=True)
     _, best_place, best_acc, best_chain = candidates[0]
     return _place_to_dict(best_place, best_acc, best_chain)
@@ -312,71 +278,69 @@ def _score_match(
     place_addr_lower = place.address.lower()
     chain_name_lower = chain.name.lower() if chain else ""
 
+    # Нормализуем ё→е для сравнения (пятёрочка = пятерочка)
+    place_name_norm = normalize_yo(place_name_lower)
+    place_addr_norm = normalize_yo(place_addr_lower)
+    chain_name_norm = normalize_yo(chain_name_lower)
+    norm_name_norm  = normalize_yo(norm_name)
+    name_query_norm = normalize_yo(name_query)
+
     # ── Совпадение по названию ───────────────────────────────────
-    if norm_name and (norm_name in place_name_lower or norm_name in chain_name_lower):
+    if norm_name_norm and (norm_name_norm in place_name_norm or norm_name_norm in chain_name_norm):
         score += 50
-    elif name_query and (name_query in place_name_lower or name_query in chain_name_lower):
+    elif name_query_norm and (name_query_norm in place_name_norm or name_query_norm in chain_name_norm):
         score += 40
     else:
-        name_words = norm_name.split()
-        for word in name_words:
-            if len(word) >= 3 and word in place_name_lower:
+        for word in norm_name_norm.split():
+            if len(word) >= 3 and word in place_name_norm:
                 score += 15
-            if len(word) >= 3 and word in chain_name_lower:
+            if len(word) >= 3 and word in chain_name_norm:
                 score += 10
 
+    # Если название не совпало — отбрасываем
     if score == 0:
         return 0
 
-    # ── Проверка улицы с учётом вариантов числительных ──────────
+    # ── Проверка улицы с учётом числительных и буквы ё ──────────
     if street_name and len(street_name) >= 3:
-        street_variants = [street_name]
-        alt_street = street_name
+        # Нормализуем и строим варианты: "2-й муринский" / "второй муринский"
+        street_norm = normalize_yo(street_name)
+        street_variants = [street_norm]
+        alt = street_norm
         for word, replacement in ORDINAL_MAP.items():
-            if word in alt_street:
-                alt_street = alt_street.replace(word, replacement)
-        if alt_street != street_name:
-            street_variants.append(alt_street)
+            if word in alt:
+                alt = alt.replace(word, replacement)
+        if alt != street_norm:
+            street_variants.append(normalize_yo(alt))
 
-        # Проверяем каждый вариант
         street_found = False
         for variant in street_variants:
-            if variant in place_addr_lower:
+            if variant in place_addr_norm:
                 street_found = True
                 break
             # Частичное совпадение — первые 5 букв
-            if len(variant) >= 5 and variant[:5] in place_addr_lower:
+            if len(variant) >= 5 and variant[:5] in place_addr_norm:
                 street_found = True
                 break
 
-        # DEBUG — удалить после исправления
-        if "муринский" in place_addr_lower or "муринск" in place_addr_lower:
-            print(f"DEBUG STREET: name={place_name_lower[:20]!r}")
-            print(f"  street_name={street_name!r}")
-            print(f"  variants={street_variants!r}")
-            print(f"  place_addr={place_addr_lower!r}")
-            print(f"  street_found={street_found}")
-            print(f"  bytes street: {street_name.encode()}")
-            print(f"  bytes addr:   {place_addr_lower[:20].encode()}")
-
         if not street_found:
-            return 0
+            return 0  # улица не совпала — объект не тот
 
         score += 40
 
     # ── Жёсткая проверка номера дома ────────────────────────────
     if house_number:
         def normalize_house(h: str) -> str:
-            h = h.lower().strip()
+            h = normalize_yo(h.lower().strip())
             h = re.sub(r'\s*(корпус|корп|к)\s*', 'к', h)
             h = re.sub(r'\s*(строение|стр|с)\s*', 'с', h)
             h = h.replace(' ', '')
             return h
 
-        user_house = normalize_house(house_number)
-        place_addr_norm = normalize_house(place_addr_lower)
+        user_house   = normalize_house(house_number)
+        addr_for_house = normalize_house(place_addr_lower)
 
-        if user_house not in place_addr_norm:
+        if user_house not in addr_for_house:
             return 0  # номер дома не совпал — объект не тот
 
         score += 30
@@ -434,6 +398,64 @@ async def find_nearest_any(
     return _sort_by_distance(result.all(), user_lat, user_lon, limit)
 
 
+async def find_nearest_by_name(
+    session: AsyncSession,
+    name_query: str,
+    nosology: str | None,
+    user_lat: float,
+    user_lon: float,
+    limit: int = 3
+) -> list[dict]:
+    """
+    Ищет ближайшие места по названию (без точного адреса).
+    Используется когда точный адрес не найден в базе.
+    """
+    norm     = normalize_yo(normalize_name(name_query))
+    original = normalize_yo(name_query.lower())
+
+    result = await session.execute(
+        select(Place, Accessibility, Chain)
+        .join(Accessibility, Place.id == Accessibility.place_id)
+        .outerjoin(Chain, Place.chain_id == Chain.id)
+        .where(
+            or_(
+                func.replace(func.lower(Place.name), 'ё', 'е').contains(norm),
+                func.replace(func.lower(Place.name), 'ё', 'е').contains(original),
+                func.lower(Place.name).contains(name_query.lower()),
+            )
+        )
+    )
+    rows = result.all()
+    return _sort_by_distance(rows, user_lat, user_lon, limit)
+
+
+# ─────────────────────────────────────────────
+# ГЕОКОДИРОВАНИЕ
+# ─────────────────────────────────────────────
+
+async def geocode_address(address: str) -> tuple[float | None, float | None]:
+    """
+    Преобразует текстовый адрес в координаты через Nominatim.
+    Возвращает (lat, lon) или (None, None) если не удалось.
+    """
+    import httpx
+    query = address if "санкт-петербург" in address.lower() else f"{address}, Санкт-Петербург"
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "json", "limit": 1, "countrycodes": "ru"},
+                headers={"User-Agent": "AccessibilityBot/1.0"},
+                timeout=10,
+            )
+            results = resp.json()
+            if results:
+                return float(results[0]["lat"]), float(results[0]["lon"])
+    except Exception:
+        pass
+    return None, None
+
+
 # ─────────────────────────────────────────────
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # ─────────────────────────────────────────────
@@ -454,26 +476,26 @@ def _nosology_filter(acc_model, nosology: str):
 
 def _place_to_dict(place: Place, acc: Accessibility, chain: Chain | None) -> dict:
     return {
-        "id": place.id,
-        "name": place.name,
-        "address": place.address,
-        "lat": place.lat,
-        "lon": place.lon,
-        "phone": place.phone or "не указан",
-        "category": place.category.value if place.category else "",
-        "chain_id": place.chain_id,
-        "chain_name": chain.name if chain else "независимое заведение",
-        "wheelchair": acc.wheelchair,
-        "blind": acc.blind,
-        "deaf": acc.deaf,
-        "accessible_entrance": acc.accessible_entrance,
-        "accessible_toilet": acc.accessible_toilet,
-        "elevator": acc.elevator,
-        "braille_signs": acc.braille_signs,
-        "audio_guide": acc.audio_guide,
-        "induction_loop": acc.induction_loop,
-        "visual_alerts": acc.visual_alerts,
-        "notes": acc.notes or "",
+        "id":                 place.id,
+        "name":               place.name,
+        "address":            place.address,
+        "lat":                place.lat,
+        "lon":                place.lon,
+        "phone":              place.phone or "не указан",
+        "category":           place.category.value if place.category else "",
+        "chain_id":           place.chain_id,
+        "chain_name":         chain.name if chain else "независимое заведение",
+        "wheelchair":         acc.wheelchair,
+        "blind":              acc.blind,
+        "deaf":               acc.deaf,
+        "accessible_entrance":acc.accessible_entrance,
+        "accessible_toilet":  acc.accessible_toilet,
+        "elevator":           acc.elevator,
+        "braille_signs":      acc.braille_signs,
+        "audio_guide":        acc.audio_guide,
+        "induction_loop":     acc.induction_loop,
+        "visual_alerts":      acc.visual_alerts,
+        "notes":              acc.notes or "",
     }
 
 
@@ -491,10 +513,10 @@ def _sort_by_distance(rows, user_lat: float, user_lon: float, limit: int) -> lis
 def format_place_card(place: dict, nosology: str, adapted: bool) -> str:
     nosology_labels = {
         "wheelchair": "колясочников ♿",
-        "blind": "слабовидящих 👁",
-        "deaf": "слабослышащих 👂",
+        "blind":      "слабовидящих 👁",
+        "deaf":       "слабослышащих 👂",
     }
-    label = nosology_labels.get(nosology, nosology)
+    label  = nosology_labels.get(nosology, nosology)
     status = "✅ Адаптировано" if adapted else "❌ Не адаптировано"
 
     details = []
@@ -527,68 +549,3 @@ def format_place_card(place: dict, nosology: str, adapted: bool) -> str:
     if place.get("notes"):
         text += f"\n💬 {place['notes']}\n"
     return text
-
-    # ─────────────────────────────────────────────
-# Геокодирование адреса → координаты
-# Используем Nominatim (бесплатно, без ключа)
-# ─────────────────────────────────────────────
-async def geocode_address(address: str) -> tuple[float | None, float | None]:
-    """
-    Преобразует текстовый адрес в координаты через Nominatim API.
-    Возвращает (lat, lon) или (None, None) если не удалось.
-    """
-    import httpx
-    query = address if "санкт-петербург" in address.lower() else f"{address}, Санкт-Петербург"
-    try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={
-                    "q": query,
-                    "format": "json",
-                    "limit": 1,
-                    "countrycodes": "ru",
-                },
-                headers={"User-Agent": "AccessibilityBot/1.0"},
-                timeout=10,
-            )
-            results = resp.json()
-            if results:
-                return float(results[0]["lat"]), float(results[0]["lon"])
-    except Exception:
-        pass
-    return None, None
-
-
-# ─────────────────────────────────────────────
-# Поиск ближайших филиалов по названию организации
-# Используется когда точный адрес не найден
-# ─────────────────────────────────────────────
-async def find_nearest_by_name(
-    session: AsyncSession,
-    name_query: str,
-    nosology: str | None,
-    user_lat: float,
-    user_lon: float,
-    limit: int = 3
-) -> list[dict]:
-    """
-    Ищет все места где название содержит name_query,
-    сортирует по расстоянию от user_lat/user_lon.
-    Нозология не фильтруется — показываем все ближайшие филиалы.
-    """
-    norm = normalize_name(name_query)
-
-    result = await session.execute(
-        select(Place, Accessibility, Chain)
-        .join(Accessibility, Place.id == Accessibility.place_id)
-        .outerjoin(Chain, Place.chain_id == Chain.id)
-        .where(
-            or_(
-                func.lower(Place.name).contains(norm),
-                func.lower(Place.name).contains(name_query.lower()),
-            )
-        )
-    )
-    rows = result.all()
-    return _sort_by_distance(rows, user_lat, user_lon, limit)
