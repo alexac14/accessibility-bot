@@ -94,49 +94,93 @@ def normalize_name(raw: str) -> str:
 def normalize_address(raw: str) -> list[str]:
     """
     Из одного введённого адреса генерирует несколько вариантов для поиска.
-    'Невский проспект 45' → ['невский пр.', 'невский проспект', 'невский', '45']
+    'Невский проспект 45' → ['невский', 'пр.', '45']
+    '2-й Муринский проспект 10' → ['2-й', 'муринский', 'пр.', '10']
     Возвращает список ключевых токенов.
     """
     text = raw.strip().lower()
-    # Убираем запятые, точки в конце, лишние пробелы
     text = re.sub(r'[,]+', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
 
     tokens = text.split()
     result_tokens = []
 
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        # Убираем точку в конце токена для сравнения
+    for token in tokens:
         token_clean = token.rstrip('.')
-
         if token_clean in STREET_ABBREVIATIONS:
-            # Заменяем полное слово на сокращение
             result_tokens.append(STREET_ABBREVIATIONS[token_clean])
         else:
             result_tokens.append(token_clean)
-        i += 1
 
     return result_tokens
 
 
+# Словарь: числительные цифрой → словом и обратно
+# Нужен чтобы "2-й муринский" находил "второй муринский" и наоборот
+ORDINAL_MAP = {
+    "1-й": "первый",  "1-я": "первая",  "1-е": "первое",
+    "2-й": "второй",  "2-я": "вторая",  "2-е": "второе",
+    "3-й": "третий",  "3-я": "третья",  "3-е": "третье",
+    "4-й": "четвёртый","4-я":"четвёртая","4-е":"четвёртое",
+    "5-й": "пятый",   "5-я": "пятая",   "5-е": "пятое",
+    "6-й": "шестой",  "6-я": "шестая",  "6-е": "шестое",
+    "7-й": "седьмой", "7-я": "седьмая", "7-е": "седьмое",
+    "8-й": "восьмой", "8-я": "восьмая", "8-е": "восьмое",
+    "9-й": "девятый", "9-я": "девятая", "9-е": "девятое",
+    "10-й":"десятый", "10-я":"десятая", "10-е":"десятое",
+    # Обратный маппинг — словом → цифрой
+    "первый": "1-й",  "первая": "1-я",  "первое": "1-е",
+    "второй": "2-й",  "вторая": "2-я",  "второе": "2-е",
+    "третий": "3-й",  "третья": "3-я",  "третье": "3-е",
+    "четвёртый":"4-й","четвёртая":"4-я","четвёртое":"4-е",
+    "пятый":  "5-й",  "пятая":  "5-я",  "пятое":  "5-е",
+    "шестой": "6-й",  "шестая": "6-я",  "шестое": "6-е",
+    "седьмой":"7-й",  "седьмая":"7-я",  "седьмое":"7-е",
+    "восьмой":"8-й",  "восьмая":"8-я",  "восьмое":"8-е",
+    "девятый":"9-й",  "девятая":"9-я",  "девятое":"9-е",
+    "десятый":"10-й", "десятая":"10-я", "десятое":"10-е",
+}
+
+
+def get_address_variants(raw: str) -> list[str]:
+    """
+    Возвращает список вариантов адреса для поиска.
+    '2-й муринский' → ['2-й муринский', 'второй муринский']
+    'второй муринский' → ['второй муринский', '2-й муринский']
+    """
+    text = raw.strip().lower()
+    text = re.sub(r'[,]+', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    variants = [text]
+
+    # Заменяем все числительные на альтернативную форму
+    alt = text
+    for word, replacement in ORDINAL_MAP.items():
+        if word in alt:
+            alt = alt.replace(word, replacement)
+
+    if alt != text:
+        variants.append(alt)
+
+    return variants
+
+
 def extract_street_name(tokens: list[str]) -> str:
     """
-    Из токенов адреса вытаскивает только название улицы (без типа и номера дома).
+    Из токенов адреса вытаскивает только название улицы.
+    ['2-й', 'муринский', 'пр.', '10'] → '2-й муринский'
     ['невский', 'пр.', '45'] → 'невский'
     """
-    # Слова-типы улиц которые надо пропустить
     street_type_words = set(STREET_ABBREVIATIONS.keys()) | set(STREET_ABBREVIATIONS.values())
     street_type_words = {w.rstrip('.') for w in street_type_words}
 
     street_words = []
     for token in tokens:
         t = token.rstrip('.')
-        # Пропускаем типы улиц и числа (номера домов)
         if t in street_type_words:
             continue
-        if re.match(r'^\d+[а-яa-z]?$', t):
+        # Пропускаем обычные номера домов: 45, 45а, 45к1
+        if re.match(r'^\d+([а-яa-z]|к\d+|\/\d+)?$', t):
             continue
         street_words.append(t)
 
@@ -146,11 +190,13 @@ def extract_street_name(tokens: list[str]) -> str:
 def extract_house_number(tokens: list[str]) -> str | None:
     """
     Вытаскивает номер дома из токенов.
-    ['невский', 'пр.', '45'] → '45'
+    Важно: '2-й' НЕ является номером дома — это порядковое числительное.
+    ['2-й', 'муринский', 'пр.', '10'] → '10'
     """
     for token in tokens:
-        # Ищем токены вида: 45, 45а, 45к1, 45/2
-        if re.match(r'^\d+([а-яa-zА-ЯA-Z]|к\d+|\/\d+)?$', token):
+        # Только чистые числа со стандартными суффиксами
+        # НЕ берём токены вида '2-й', '3-я' — они часть названия улицы
+        if re.match(r'^\d+([а-яa-z]|к\d+|\/\d+)?$', token):
             return token
     return None
 
@@ -279,26 +325,37 @@ def _score_match(
             if len(word) >= 3 and word in chain_name_lower:
                 score += 10
 
-    # Если название не совпало вообще — сразу отбрасываем
     if score == 0:
         return 0
 
-    # ── Жёсткая проверка улицы ──────────────────────────────────
-    # Если пользователь указал название улицы — оно ОБЯЗАНО
-    # присутствовать в адресе объекта из базы.
-    # Это исключает ситуацию когда совпал только номер дома,
-    # а улица совершенно другая.
+    # ── Проверка улицы с учётом вариантов числительных ──────────
+    # Генерируем варианты: "2-й муринский" и "второй муринский"
     if street_name and len(street_name) >= 3:
-        if street_name not in place_addr_lower:
-            # Пробуем частичное совпадение — минимум 5 первых букв улицы
-            # ("буденного" → "буден" должно найтись в адресе)
-            partial = street_name[:5]
-            if partial not in place_addr_lower:
-                return 0  # улица не совпала — объект точно не тот
+        street_variants = [street_name]
+        alt_street = street_name
+        for word, replacement in ORDINAL_MAP.items():
+            if word in alt_street:
+                alt_street = alt_street.replace(word, replacement)
+        if alt_street != street_name:
+            street_variants.append(alt_street)
+
+        # Проверяем каждый вариант
+        street_found = False
+        for variant in street_variants:
+            if variant in place_addr_lower:
+                street_found = True
+                break
+            # Частичное совпадение — первые 5 букв
+            if len(variant) >= 5 and variant[:5] in place_addr_lower:
+                street_found = True
+                break
+
+        if not street_found:
+            return 0  # улица не совпала — объект точно не тот
+
         score += 40
 
     # ── Жёсткая проверка номера дома ────────────────────────────
-    # Если пользователь указал номер — он ОБЯЗАН совпасть точно.
     if house_number:
         def normalize_house(h: str) -> str:
             h = h.lower().strip()
