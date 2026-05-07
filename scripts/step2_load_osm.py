@@ -213,7 +213,7 @@ async def save_one(session, item: dict, chain_cache: dict) -> str:
             lat=item["lat"],
             lon=item["lon"],
             phone=(item.get("phone") or "")[:50] or None,
-            website=item.get("website"),
+            website=(item.get("website") or "")[:200] or None,
             category=category,
             chain_id=chain_id,
         )
