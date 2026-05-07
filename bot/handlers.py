@@ -1,528 +1,432 @@
-# services/recommender.py
-# Логика поиска и рекомендаций с умным распознаванием адресов и названий
-from sqlalchemy import select, and_, func, or_
-import math
-import re
-from sqlalchemy import select, and_, func, or_
-from sqlalchemy.ext.asyncio import AsyncSession
+# bot/handlers.py
 
-from db.models import Place, Accessibility, Chain, User
+from aiogram import Router, F
+from aiogram.types import Message, CallbackQuery
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
+from db.base import AsyncSessionLocal
+from services.recommender import (
+    get_or_create_user, save_nosology, get_user_nosology,
+    find_place, is_adapted, find_nearest_same_chain,
+    find_nearest_any, format_place_card,
+    normalize_address, find_nearest_by_name, geocode_address
+)
+from bot.keyboards import (
+    nosology_keyboard, alternatives_keyboard,
+    route_keyboard, new_search_keyboard, places_list_keyboard,
+    main_menu_keyboard
+)
 
-# ─────────────────────────────────────────────
-# СЛОВАРИ НОРМАЛИЗАЦИИ
-# ─────────────────────────────────────────────
-
-# Сокращения улиц: что пользователь пишет → что хранится в базе
-STREET_ABBREVIATIONS = {
-    "проспект": "пр.",
-    "пр-т":     "пр.",
-    "пр-кт":    "пр.",
-    "пр":       "пр.",
-    "улица":    "ул.",
-    "ул":       "ул.",
-    "переулок": "пер.",
-    "пер":      "пер.",
-    "площадь":  "пл.",
-    "пл":       "пл.",
-    "шоссе":    "ш.",
-    "ш":        "ш.",
-    "бульвар":  "б-р.",
-    "б-р":      "б-р.",
-    "набережная": "наб.",
-    "наб":      "наб.",
-    "линия":    "лин.",
-    "лин":      "лин.",
-    "проезд":   "пр-д.",
-    "пр-д":     "пр-д.",
-    "тупик":    "туп.",
-    "аллея":    "ал.",
-}
-
-# Сокращения организаций: неполное название → что искать в базе
-ORG_ALIASES = {
-    "сбер":          "сбербанк",
-    "сбербанк":      "сбербанк",
-    "пятак":         "пятёрочка",
-    "пятёрка":       "пятёрочка",
-    "пятерка":       "пятёрочка",
-    "магнит":        "магнит",
-    "перекрёсток":   "перекрёсток",
-    "перекресток":   "перекрёсток",
-    "вкусвилл":      "вкусвилл",
-    "вкус вилл":     "вкусвилл",
-    "макдак":        "макдоналдс",
-    "маки":          "макдоналдс",
-    "макдоналдс":    "макдоналдс",
-    "бургер кинг":   "бургер кинг",
-    "бк":            "бургер кинг",
-    "кфс":           "kfc",
-    "мфц":           "мфц",
-    "мвд":           "мвд",
-    "сзту":          "сзту",
-    "невис":         "аптека невис",
-    "аптека невис":  "аптека невис",
-    "кофехауз":      "кофе хауз",
-    "кофе хауз":     "кофе хауз",
-    "галерея":       "галерея",
-    "лента":         "лента",
-    "окей":          "окей",
-    "о'кей":         "окей",
-    "park inn":      "park inn",
-    "паркинн":       "park inn",
-    "мариинская":    "мариинская больница",
-}
+router = Router()
 
 
 # ─────────────────────────────────────────────
-# НОРМАЛИЗАЦИЯ ТЕКСТА
+# Состояния FSM
 # ─────────────────────────────────────────────
-
-def normalize_name(raw: str) -> str:
-    """
-    Приводит название организации к нормализованному виду для поиска.
-    'Сбер' → 'сбербанк'
-    'Кофехауз' → 'кофе хауз'
-    """
-    cleaned = raw.strip().lower()
-    # Убираем лишние пробелы
-    cleaned = re.sub(r'\s+', ' ', cleaned)
-    # Проверяем алиасы
-    return ORG_ALIASES.get(cleaned, cleaned)
-
-
-def normalize_address(raw: str) -> list[str]:
-    """
-    Из одного введённого адреса генерирует несколько вариантов для поиска.
-    'Невский проспект 45' → ['невский пр.', 'невский проспект', 'невский', '45']
-    Возвращает список ключевых токенов.
-    """
-    text = raw.strip().lower()
-    # Убираем запятые, точки в конце, лишние пробелы
-    text = re.sub(r'[,]+', ' ', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-
-    tokens = text.split()
-    result_tokens = []
-
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        # Убираем точку в конце токена для сравнения
-        token_clean = token.rstrip('.')
-
-        if token_clean in STREET_ABBREVIATIONS:
-            # Заменяем полное слово на сокращение
-            result_tokens.append(STREET_ABBREVIATIONS[token_clean])
-        else:
-            result_tokens.append(token_clean)
-        i += 1
-
-    return result_tokens
-
-
-def extract_street_name(tokens: list[str]) -> str:
-    """
-    Из токенов адреса вытаскивает только название улицы (без типа и номера дома).
-    ['невский', 'пр.', '45'] → 'невский'
-    """
-    # Слова-типы улиц которые надо пропустить
-    street_type_words = set(STREET_ABBREVIATIONS.keys()) | set(STREET_ABBREVIATIONS.values())
-    street_type_words = {w.rstrip('.') for w in street_type_words}
-
-    street_words = []
-    for token in tokens:
-        t = token.rstrip('.')
-        # Пропускаем типы улиц и числа (номера домов)
-        if t in street_type_words:
-            continue
-        if re.match(r'^\d+[а-яa-z]?$', t):
-            continue
-        street_words.append(t)
-
-    return ' '.join(street_words)
-
-
-def extract_house_number(tokens: list[str]) -> str | None:
-    """
-    Вытаскивает номер дома из токенов.
-    ['невский', 'пр.', '45'] → '45'
-    """
-    for token in tokens:
-        # Ищем токены вида: 45, 45а, 45к1, 45/2
-        if re.match(r'^\d+([а-яa-zА-ЯA-Z]|к\d+|\/\d+)?$', token):
-            return token
-    return None
+class SearchStates(StatesGroup):
+    waiting_name = State()
+    waiting_address = State()
 
 
 # ─────────────────────────────────────────────
-# РАССТОЯНИЕ HAVERSINE
+# Вспомогательная: запустить новый поиск новым сообщением
 # ─────────────────────────────────────────────
-
-def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    R = 6371
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-
-
-# ─────────────────────────────────────────────
-# РАБОТА С ПОЛЬЗОВАТЕЛЯМИ
-# ─────────────────────────────────────────────
-
-async def get_or_create_user(session: AsyncSession, telegram_id: int, username: str | None) -> User:
-    result = await session.execute(select(User).where(User.telegram_id == telegram_id))
-    user = result.scalar_one_or_none()
-    if not user:
-        user = User(telegram_id=telegram_id, username=username)
-        session.add(user)
-        await session.commit()
-        await session.refresh(user)
-    return user
-
-
-async def save_nosology(session: AsyncSession, telegram_id: int, nosology: str) -> None:
-    result = await session.execute(select(User).where(User.telegram_id == telegram_id))
-    user = result.scalar_one_or_none()
-    if user:
-        user.nosology = nosology
-        await session.commit()
-
-
-async def get_user_nosology(session: AsyncSession, telegram_id: int) -> str | None:
-    result = await session.execute(select(User.nosology).where(User.telegram_id == telegram_id))
-    return result.scalar_one_or_none()
-
-
-# ─────────────────────────────────────────────
-# УМНЫЙ ПОИСК МЕСТА
-# ─────────────────────────────────────────────
-
-async def find_place(session: AsyncSession, name_query: str, address_query: str) -> dict | None:
-    """
-    Ищет место по названию и адресу с несколькими стратегиями:
-    1. Точное совпадение (нормализованное)
-    2. По названию улицы + номеру дома
-    3. Только по названию улицы (если номер не распознан)
-    4. Fuzzy: только название организации + улица без номера
-    Возвращает лучший результат или None.
-    """
-    # Нормализуем название организации
-    norm_name = normalize_name(name_query)
-
-    # Нормализуем адрес в токены
-    addr_tokens = normalize_address(address_query)
-    street_name = extract_street_name(addr_tokens)
-    house_number = extract_house_number(addr_tokens)
-
-    # Получаем ВСЕ места из базы с их доступностью
-    result = await session.execute(
-        select(Place, Accessibility, Chain)
-        .join(Accessibility, Place.id == Accessibility.place_id)
-        .outerjoin(Chain, Place.chain_id == Chain.id)
-    )
-    all_rows = result.all()
-
-    if not all_rows:
-        return None
-
-    # Оцениваем каждое место — считаем score совпадения
-    candidates = []
-    for place, acc, chain in all_rows:
-        score = _score_match(
-            place=place,
-            chain=chain,
-            norm_name=norm_name,
-            name_query=name_query.lower(),
-            street_name=street_name,
-            house_number=house_number,
-            addr_tokens=addr_tokens,
+async def start_new_search(message: Message, state: FSMContext, nosology: str | None):
+    if not nosology:
+        await message.answer(
+            "Сначала выбери нозологию:",
+            reply_markup=nosology_keyboard()
         )
-        if score > 0:
-            candidates.append((score, place, acc, chain))
+        return
 
-    if not candidates:
-        return None
-
-    # Берём место с наибольшим score
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    _, best_place, best_acc, best_chain = candidates[0]
-    return _place_to_dict(best_place, best_acc, best_chain)
-
-
-def _score_match(
-    place: Place,
-    chain: Chain | None,
-    norm_name: str,
-    name_query: str,
-    street_name: str,
-    house_number: str | None,
-    addr_tokens: list[str],
-) -> int:
-    score = 0
-    place_name_lower = place.name.lower()
-    place_addr_lower = place.address.lower()
-    chain_name_lower = chain.name.lower() if chain else ""
-
-    # ── Совпадение по названию ───────────────────────────────────
-    if norm_name and (norm_name in place_name_lower or norm_name in chain_name_lower):
-        score += 50
-    elif name_query and (name_query in place_name_lower or name_query in chain_name_lower):
-        score += 40
-    else:
-        name_words = norm_name.split()
-        for word in name_words:
-            if len(word) >= 3 and word in place_name_lower:
-                score += 15
-            if len(word) >= 3 and word in chain_name_lower:
-                score += 10
-
-    # Если название не совпало вообще — сразу отбрасываем
-    if score == 0:
-        return 0
-
-    # ── Жёсткая проверка улицы ──────────────────────────────────
-    # Если пользователь указал название улицы — оно ОБЯЗАНО
-    # присутствовать в адресе объекта из базы.
-    # Это исключает ситуацию когда совпал только номер дома,
-    # а улица совершенно другая.
-    if street_name and len(street_name) >= 3:
-        if street_name not in place_addr_lower:
-            # Пробуем частичное совпадение — минимум 5 первых букв улицы
-            # ("буденного" → "буден" должно найтись в адресе)
-            partial = street_name[:5]
-            if partial not in place_addr_lower:
-                return 0  # улица не совпала — объект точно не тот
-        score += 40
-
-    # ── Жёсткая проверка номера дома ────────────────────────────
-    # Если пользователь указал номер — он ОБЯЗАН совпасть точно.
-    if house_number:
-        def normalize_house(h: str) -> str:
-            h = h.lower().strip()
-            h = re.sub(r'\s*(корпус|корп|к)\s*', 'к', h)
-            h = re.sub(r'\s*(строение|стр|с)\s*', 'с', h)
-            h = h.replace(' ', '')
-            return h
-
-        user_house = normalize_house(house_number)
-        place_addr_norm = normalize_house(place_addr_lower)
-
-        if user_house not in place_addr_norm:
-            return 0  # номер дома не совпал — объект не тот
-
-        score += 30
-
-    return score
-
-
-# ─────────────────────────────────────────────
-# ПОИСК АЛЬТЕРНАТИВ
-# ─────────────────────────────────────────────
-
-async def find_nearest_same_chain(
-    session: AsyncSession,
-    chain_id: int,
-    nosology: str,
-    user_lat: float,
-    user_lon: float,
-    exclude_place_id: int,
-    limit: int = 3
-) -> list[dict]:
-    if not chain_id:
-        return []
-    result = await session.execute(
-        select(Place, Accessibility, Chain)
-        .join(Accessibility, Place.id == Accessibility.place_id)
-        .outerjoin(Chain, Place.chain_id == Chain.id)
-        .where(and_(
-            Place.chain_id == chain_id,
-            Place.id != exclude_place_id,
-            _nosology_filter(Accessibility, nosology)
-        ))
-    )
-    return _sort_by_distance(result.all(), user_lat, user_lon, limit)
-
-
-async def find_nearest_any(
-    session: AsyncSession,
-    category: str,
-    nosology: str,
-    user_lat: float,
-    user_lon: float,
-    exclude_place_id: int,
-    limit: int = 3
-) -> list[dict]:
-    result = await session.execute(
-        select(Place, Accessibility, Chain)
-        .join(Accessibility, Place.id == Accessibility.place_id)
-        .outerjoin(Chain, Place.chain_id == Chain.id)
-        .where(and_(
-            Place.category == category,
-            Place.id != exclude_place_id,
-            _nosology_filter(Accessibility, nosology)
-        ))
-    )
-    return _sort_by_distance(result.all(), user_lat, user_lon, limit)
-
-
-# ─────────────────────────────────────────────
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# ─────────────────────────────────────────────
-
-def is_adapted(place_dict: dict, nosology: str) -> bool:
-    return place_dict.get(nosology, False)
-
-
-def _nosology_filter(acc_model, nosology: str):
-    if nosology == "wheelchair":
-        return acc_model.wheelchair == True
-    elif nosology == "blind":
-        return acc_model.blind == True
-    elif nosology == "deaf":
-        return acc_model.deaf == True
-    return acc_model.wheelchair == True
-
-
-def _place_to_dict(place: Place, acc: Accessibility, chain: Chain | None) -> dict:
-    return {
-        "id": place.id,
-        "name": place.name,
-        "address": place.address,
-        "lat": place.lat,
-        "lon": place.lon,
-        "phone": place.phone or "не указан",
-        "category": place.category.value if place.category else "",
-        "chain_id": place.chain_id,
-        "chain_name": chain.name if chain else "независимое заведение",
-        "wheelchair": acc.wheelchair,
-        "blind": acc.blind,
-        "deaf": acc.deaf,
-        "accessible_entrance": acc.accessible_entrance,
-        "accessible_toilet": acc.accessible_toilet,
-        "elevator": acc.elevator,
-        "braille_signs": acc.braille_signs,
-        "audio_guide": acc.audio_guide,
-        "induction_loop": acc.induction_loop,
-        "visual_alerts": acc.visual_alerts,
-        "notes": acc.notes or "",
+    await state.set_state(SearchStates.waiting_name)
+    nosology_names = {
+        "wheelchair": "Колясочник ♿",
+        "blind":      "Слабовидящий 👁",
+        "deaf":       "Слабослышащий 👂",
     }
-
-
-def _sort_by_distance(rows, user_lat: float, user_lon: float, limit: int) -> list[dict]:
-    results = []
-    for place, acc, chain in rows:
-        dist = haversine(user_lat, user_lon, place.lat, place.lon)
-        d = _place_to_dict(place, acc, chain)
-        d["distance_km"] = dist
-        results.append(d)
-    results.sort(key=lambda x: x["distance_km"])
-    return results[:limit]
-
-
-def format_place_card(place: dict, nosology: str, adapted: bool) -> str:
-    nosology_labels = {
-        "wheelchair": "колясочников ♿",
-        "blind": "слабовидящих 👁",
-        "deaf": "слабослышащих 👂",
-    }
-    label = nosology_labels.get(nosology, nosology)
-    status = "✅ Адаптировано" if adapted else "❌ Не адаптировано"
-
-    details = []
-    if nosology == "wheelchair":
-        if place.get("accessible_entrance"):
-            details.append("• Доступный вход (пандус/автодверь)")
-        if place.get("accessible_toilet"):
-            details.append("• Доступный туалет")
-        if place.get("elevator"):
-            details.append("• Лифт")
-    elif nosology == "blind":
-        if place.get("braille_signs"):
-            details.append("• Таблички Брайля")
-        if place.get("audio_guide"):
-            details.append("• Аудиогид / голосовые подсказки")
-    elif nosology == "deaf":
-        if place.get("induction_loop"):
-            details.append("• Индукционная петля")
-        if place.get("visual_alerts"):
-            details.append("• Световые оповещения")
-
-    text = (
-        f"🏢 <b>{place['name']}</b>\n"
-        f"📮 {place['address']}\n"
-        f"📞 {place['phone']}\n\n"
-        f"{status} для {label}\n"
+    await message.answer(
+        f"Нозология: <b>{nosology_names.get(nosology, nosology)}</b>\n\n"
+        f"Введи <b>название</b> организации.\n"
+        f"Например: <i>Сбербанк</i>, <i>Сбер</i>, <i>Аптека Невис</i>",
+        parse_mode="HTML"
     )
-    if details:
-        text += "\n".join(details) + "\n"
-    if place.get("notes"):
-        text += f"\n💬 {place['notes']}\n"
-    return text
 
-    # ─────────────────────────────────────────────
-# Геокодирование адреса → координаты
-# Используем Nominatim (бесплатно, без ключа)
+
 # ─────────────────────────────────────────────
-async def geocode_address(address: str) -> tuple[float | None, float | None]:
-    """
-    Преобразует текстовый адрес в координаты через Nominatim API.
-    Возвращает (lat, lon) или (None, None) если не удалось.
-    """
-    import httpx
-    query = address if "санкт-петербург" in address.lower() else f"{address}, Санкт-Петербург"
+# /start — приветствие + постоянная клавиатура
+# ─────────────────────────────────────────────
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    async with AsyncSessionLocal() as session:
+        await get_or_create_user(
+            session,
+            telegram_id=message.from_user.id,
+            username=message.from_user.username
+        )
+
+    # Это сообщение ПОКАЗЫВАЕТ постоянную клавиатуру над полем ввода
+    await message.answer(
+        "👋 Привет! Я помогу найти доступные места в Санкт-Петербурге.\n\n"
+        "Кнопки <b>«🔍 Новый поиск»</b> и <b>«♿ Сменить нозологию»</b> "
+        "всегда доступны над клавиатурой.\n\n"
+        "Сначала выбери свою нозологию 👇",
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard()
+    )
+    
+
+
+# ─────────────────────────────────────────────
+# /help
+# ─────────────────────────────────────────────
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    await message.answer(
+        "ℹ️ <b>Как пользоваться ботом:</b>\n\n"
+        "1️⃣ Нажми <b>«♿ Сменить нозологию»</b> и выбери свою\n"
+        "2️⃣ Нажми <b>«🔍 Новый поиск»</b>\n"
+        "3️⃣ Введи название организации\n"
+        "   (можно сокращённо: <i>Сбер</i>, <i>Пятёрка</i>)\n"
+        "4️⃣ Введи адрес в любом формате:\n"
+        "   <i>Невский 45</i> или <i>Невский проспект, 45</i>\n"
+        "5️⃣ Бот проверит адаптацию и предложит маршрут\n\n"
+        "📋 <b>Команды:</b>\n"
+        "/search — начать поиск\n"
+        "/nosology — сменить нозологию\n"
+        "/start — главное меню\n"
+        "/help — эта справка",
+        parse_mode="HTML"
+    )
+
+
+# ─────────────────────────────────────────────
+# /nosology
+# ─────────────────────────────────────────────
+@router.message(Command("nosology"))
+async def cmd_nosology(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Выбери нозологию:", reply_markup=nosology_keyboard())
+
+
+# ─────────────────────────────────────────────
+# /search
+# ─────────────────────────────────────────────
+@router.message(Command("search"))
+async def cmd_search(message: Message, state: FSMContext):
+    async with AsyncSessionLocal() as session:
+        nosology = await get_user_nosology(session, message.from_user.id)
+    await start_new_search(message, state, nosology)
+
+
+# ─────────────────────────────────────────────
+# Кнопка "🔍 Новый поиск" на постоянной клавиатуре
+# ─────────────────────────────────────────────
+@router.message(F.text == "🔍 Новый поиск")
+async def menu_new_search(message: Message, state: FSMContext):
+    await state.clear()
+    async with AsyncSessionLocal() as session:
+        nosology = await get_user_nosology(session, message.from_user.id)
+    await start_new_search(message, state, nosology)
+
+
+# ─────────────────────────────────────────────
+# Кнопка "♿ Сменить нозологию" на постоянной клавиатуре
+# ─────────────────────────────────────────────
+@router.message(F.text == "♿ Сменить нозологию")
+async def menu_change_nosology(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Выбери нозологию:", reply_markup=nosology_keyboard())
+
+
+# ─────────────────────────────────────────────
+# Callback: нозология выбрана
+# ─────────────────────────────────────────────
+@router.callback_query(F.data.startswith("nosology:"))
+async def cb_nosology(callback: CallbackQuery, state: FSMContext):
+    nosology = callback.data.split(":")[1]
+
+    async with AsyncSessionLocal() as session:
+        await get_or_create_user(
+            session,
+            telegram_id=callback.from_user.id,
+            username=callback.from_user.username
+        )
+        await save_nosology(session, callback.from_user.id, nosology)
+
+    nosology_names = {
+        "wheelchair": "Колясочник ♿",
+        "blind":      "Слабовидящий 👁",
+        "deaf":       "Слабослышащий 👂",
+    }
+    # Заменяем сообщение с выбором на подтверждение
+    await callback.message.edit_text(
+        f"✅ Нозология сохранена: <b>{nosology_names[nosology]}</b>",
+        parse_mode="HTML"
+    )
+    # Начинаем поиск — новым сообщением
+    await state.set_state(SearchStates.waiting_name)
+    await callback.message.answer(
+        "Введи <b>название</b> организации.\n"
+        "Например: <i>Сбербанк</i>, <i>Сбер</i>, <i>Аптека Невис</i>",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+# ─────────────────────────────────────────────
+# Callback: новый поиск (inline-кнопка «Попробовать снова»)
+# Убирает кнопки, текст результата остаётся
+# ─────────────────────────────────────────────
+@router.callback_query(F.data == "new_search")
+async def cb_new_search(callback: CallbackQuery, state: FSMContext):
+    async with AsyncSessionLocal() as session:
+        nosology = await get_user_nosology(session, callback.from_user.id)
+
+    # Убираем только кнопки — результат поиска остаётся в диалоге
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={
-                    "q": query,
-                    "format": "json",
-                    "limit": 1,
-                    "countrycodes": "ru",
-                },
-                headers={"User-Agent": "AccessibilityBot/1.0"},
-                timeout=10,
-            )
-            results = resp.json()
-            if results:
-                return float(results[0]["lat"]), float(results[0]["lon"])
+        await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    return None, None
+
+    await start_new_search(callback.message, state, nosology)
+    await callback.answer()
 
 
 # ─────────────────────────────────────────────
-# Поиск ближайших филиалов по названию организации
-# Используется когда точный адрес не найден
+# Callback: сменить нозологию (inline)
 # ─────────────────────────────────────────────
-async def find_nearest_by_name(
-    session: AsyncSession,
-    name_query: str,
-    nosology: str | None,
-    user_lat: float,
-    user_lon: float,
-    limit: int = 3
-) -> list[dict]:
-    """
-    Ищет все места где название содержит name_query,
-    сортирует по расстоянию от user_lat/user_lon.
-    Нозология не фильтруется — показываем все ближайшие филиалы.
-    """
-    norm = normalize_name(name_query)
-
-    result = await session.execute(
-        select(Place, Accessibility, Chain)
-        .join(Accessibility, Place.id == Accessibility.place_id)
-        .outerjoin(Chain, Place.chain_id == Chain.id)
-        .where(
-            or_(
-                func.lower(Place.name).contains(norm),
-                func.lower(Place.name).contains(name_query.lower()),
-            )
-        )
+@router.callback_query(F.data == "change_nosology")
+async def cb_change_nosology(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer(
+        "Выбери нозологию:",
+        reply_markup=nosology_keyboard()
     )
-    rows = result.all()
-    return _sort_by_distance(rows, user_lat, user_lon, limit)
+    await callback.answer()
+
+
+# ─────────────────────────────────────────────
+# FSM Шаг 1: получили название
+# ─────────────────────────────────────────────
+@router.message(SearchStates.waiting_name)
+async def got_name(message: Message, state: FSMContext):
+    name = message.text.strip()
+    if len(name) < 2:
+        await message.answer("Название слишком короткое. Попробуй ещё раз:")
+        return
+
+    await state.update_data(org_name=name)
+    await state.set_state(SearchStates.waiting_address)
+    await message.answer(
+        f"🏢 Ищем: <b>{name}</b>\n\n"
+        f"Введи <b>адрес</b> — улицу и номер дома.\n"
+        f"Можно в любом формате:\n"
+        f"• <i>Невский 45</i>\n"
+        f"• <i>Невский проспект, 45</i>\n"
+        f"• <i>Невский пр. 45</i>",
+        parse_mode="HTML"
+    )
+
+
+# ─────────────────────────────────────────────
+# FSM Шаг 2: получили адрес → ищем
+# ─────────────────────────────────────────────
+@router.message(SearchStates.waiting_address)
+async def got_address(message: Message, state: FSMContext):
+    address = message.text.strip()
+    if len(address) < 2:
+        await message.answer("Адрес слишком короткий. Попробуй ещё раз:")
+        return
+
+    data = await state.get_data()
+    org_name = data.get("org_name", "")
+    await state.clear()
+
+    searching_msg = await message.answer("🔍 Ищу в базе данных...")
+
+    async with AsyncSessionLocal() as session:
+        nosology = await get_user_nosology(session, message.from_user.id)
+
+        if not nosology:
+            await searching_msg.edit_text(
+                "❗ Сначала выбери нозологию:",
+                reply_markup=nosology_keyboard()
+            )
+            return
+
+        place = await find_place(session, org_name, address)
+
+        if not place:
+            # Адрес не найден точно — но попробуем найти филиалы этой сети рядом
+            async with AsyncSessionLocal() as session2:
+                nosology2 = await get_user_nosology(session2, message.from_user.id)
+                user_lat, user_lon = await geocode_address(address)
+                nearby = []
+                if user_lat and user_lon:
+                    nearby = await find_nearest_by_name(
+                        session2, org_name, nosology2, user_lat, user_lon, limit=3
+                    )
+
+            if nearby:
+                text = (
+                    f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе.\n\n"
+                    f"Но нашёл ближайшие <b>{org_name}</b> рядом:\n\n"
+                )
+                for i, p in enumerate(nearby, 1):
+                    text += f"{i}. <b>{p['name']}</b>\n   {p['address']}\n   📏 {p['distance_km']:.1f} км\n\n"
+                text += "Нажми на место, чтобы построить маршрут:"
+                await searching_msg.edit_text(
+                    text, parse_mode="HTML",
+                    reply_markup=places_list_keyboard(nearby)
+                )
+            else:
+                await searching_msg.edit_text(
+                    f"😔 Не нашёл <b>{org_name}</b> по адресу <b>{address}</b> в базе.\n\n"
+                    f"<b>Советы:</b>\n"
+                    f"• Проверь адрес — возможно номер дома другой\n"
+                    f"• Сократи название: <i>Сбербанк</i> → <i>Сбер</i>\n"
+                    f"• Убедись, что место добавлено в базу",
+                    parse_mode="HTML",
+                    reply_markup=new_search_keyboard()
+                )
+            return
+
+        adapted = is_adapted(place, nosology)
+        card_text = format_place_card(place, nosology, adapted)
+
+        if adapted:
+            await searching_msg.edit_text(
+                card_text,
+                parse_mode="HTML",
+                reply_markup=route_keyboard(place["lat"], place["lon"], place["name"])
+            )
+        else:
+            await searching_msg.edit_text(
+                card_text + "\n\n⬇️ Что хочешь найти вместо этого?",
+                parse_mode="HTML",
+                reply_markup=alternatives_keyboard(
+                    chain_id=place["chain_id"] or 0,
+                    category=place["category"],
+                    lat=place["lat"],
+                    lon=place["lon"]
+                )
+            )
+
+
+# ─────────────────────────────────────────────
+# Callback: выбор альтернативы
+# ─────────────────────────────────────────────
+@router.callback_query(F.data.startswith("alt:"))
+async def cb_alternatives(callback: CallbackQuery):
+    parts    = callback.data.split(":")
+    alt_type = parts[1]
+    chain_id = int(parts[2])
+    category = parts[3]
+    lat      = float(parts[4])
+    lon      = float(parts[5])
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    searching_msg = await callback.message.answer("🔍 Ищу альтернативы...")
+
+    async with AsyncSessionLocal() as session:
+        nosology = await get_user_nosology(session, callback.from_user.id)
+
+        if alt_type == "chain" and chain_id > 0:
+            places = await find_nearest_same_chain(
+                session=session, chain_id=chain_id, nosology=nosology,
+                user_lat=lat, user_lon=lon, exclude_place_id=0, limit=3
+            )
+            header = "🏢 Ближайшие адаптированные филиалы этой сети:"
+        else:
+            places = await find_nearest_any(
+                session=session, category=category, nosology=nosology,
+                user_lat=lat, user_lon=lon, exclude_place_id=0, limit=3
+            )
+            category_names = {
+                "cafe": "кафе", "pharmacy": "аптеки", "bank": "банки",
+                "clinic": "клиники", "supermarket": "супермаркеты",
+                "mall": "торговые центры", "government": "госучреждения",
+                "sport": "спортивные объекты", "hotel": "гостиницы",
+            }
+            header = f"📍 Ближайшие адаптированные {category_names.get(category, 'места')}:"
+
+    if not places:
+        await searching_msg.edit_text(
+            "😔 Подходящих альтернатив в базе не нашлось.",
+            reply_markup=new_search_keyboard()
+        )
+        await callback.answer()
+        return
+
+    nosology_labels = {
+        "wheelchair": "колясочников ♿",
+        "blind":      "слабовидящих 👁",
+        "deaf":       "слабослышащих 👂",
+    }
+    text = (
+        f"{header}\n"
+        f"<i>(адаптированы для {nosology_labels.get(nosology, nosology)})</i>\n\n"
+    )
+    for i, p in enumerate(places, 1):
+        text += f"{i}. <b>{p['name']}</b>\n   {p['address']}\n   📏 {p['distance_km']:.1f} км\n\n"
+    text += "Нажми на место, чтобы построить маршрут:"
+
+    await searching_msg.edit_text(
+        text, parse_mode="HTML", reply_markup=places_list_keyboard(places)
+    )
+    await callback.answer()
+
+
+# ─────────────────────────────────────────────
+# Callback: выбрано конкретное место из списка
+# ─────────────────────────────────────────────
+@router.callback_query(F.data.startswith("show_route:"))
+async def cb_show_route(callback: CallbackQuery):
+    parts    = callback.data.split(":")
+    dest_lat = float(parts[1])
+    dest_lon = float(parts[2])
+    place_id = int(parts[3])
+
+    async with AsyncSessionLocal() as session:
+        from sqlalchemy import select
+        from db.models import Place, Accessibility, Chain
+        result = await session.execute(
+            select(Place, Accessibility, Chain)
+            .join(Accessibility, Place.id == Accessibility.place_id)
+            .outerjoin(Chain, Place.chain_id == Chain.id)
+            .where(Place.id == place_id)
+        )
+        row = result.first()
+
+    if not row:
+        await callback.answer("Место не найдено", show_alert=True)
+        return
+
+    place_obj, acc_obj, _ = row
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    text = (
+        f"🏢 <b>{place_obj.name}</b>\n"
+        f"📮 {place_obj.address}\n"
+        f"📞 {place_obj.phone or 'не указан'}\n"
+    )
+    if acc_obj.notes:
+        text += f"\n💬 {acc_obj.notes}\n"
+
+    await callback.message.answer(
+        text, parse_mode="HTML",
+        reply_markup=route_keyboard(dest_lat, dest_lon, place_obj.name)
+    )
+    await callback.answer()
