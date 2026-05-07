@@ -75,7 +75,10 @@ async def cmd_start(message: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=main_menu_keyboard()
     )
-    await message.answer("Кто ты?", reply_markup=nosology_keyboard())
+    await message.answer(
+        "Выбери нозологию:",
+        reply_markup=nosology_keyboard()
+    )
 
 
 # ─────────────────────────────────────────────
