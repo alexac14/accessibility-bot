@@ -1,6 +1,6 @@
 # services/recommender.py
 # Логика поиска и рекомендаций с умным распознаванием адресов и названий
-
+from sqlalchemy import select, and_, func, or_
 import math
 import re
 from sqlalchemy import select, and_, func, or_
@@ -279,40 +279,44 @@ def _score_match(
             if len(word) >= 3 and word in chain_name_lower:
                 score += 10
 
+    # Если название не совпало вообще — сразу отбрасываем
     if score == 0:
         return 0
 
-    # ── Совпадение по номеру дома — ЖЁСТКАЯ ПРОВЕРКА ────────────
-    # Если пользователь указал номер дома — он ОБЯЗАН совпасть.
-    # Несовпадение сразу возвращает 0 (объект не подходит).
+    # ── Жёсткая проверка улицы ──────────────────────────────────
+    # Если пользователь указал название улицы — оно ОБЯЗАНО
+    # присутствовать в адресе объекта из базы.
+    # Это исключает ситуацию когда совпал только номер дома,
+    # а улица совершенно другая.
+    if street_name and len(street_name) >= 3:
+        if street_name not in place_addr_lower:
+            # Пробуем частичное совпадение — минимум 5 первых букв улицы
+            # ("буденного" → "буден" должно найтись в адресе)
+            partial = street_name[:5]
+            if partial not in place_addr_lower:
+                return 0  # улица не совпала — объект точно не тот
+        score += 40
+
+    # ── Жёсткая проверка номера дома ────────────────────────────
+    # Если пользователь указал номер — он ОБЯЗАН совпасть точно.
     if house_number:
-        # Нормализуем: убираем пробелы, приводим к нижнему регистру
-        # "45к1" → "45к1", "45 к1" → "45к1", "45 корп 1" → "45к1"
         def normalize_house(h: str) -> str:
             h = h.lower().strip()
-            h = h.replace(" корп ", "к").replace(" корпус ", "к")
-            h = h.replace(" к ", "к").replace(" ", "")
+            h = re.sub(r'\s*(корпус|корп|к)\s*', 'к', h)
+            h = re.sub(r'\s*(строение|стр|с)\s*', 'с', h)
+            h = h.replace(' ', '')
             return h
 
         user_house = normalize_house(house_number)
         place_addr_norm = normalize_house(place_addr_lower)
 
         if user_house not in place_addr_norm:
-            return 0  # номер не совпал — объект точно не тот
+            return 0  # номер дома не совпал — объект не тот
 
-        score += 30  # номер совпал — бонус
-
-    # ── Совпадение по названию улицы ────────────────────────────
-    if street_name and street_name in place_addr_lower:
-        score += 40
-    else:
-        matched_tokens = 0
-        for token in addr_tokens:
-            if len(token) >= 3 and token in place_addr_lower:
-                matched_tokens += 1
-        score += matched_tokens * 10
+        score += 30
 
     return score
+
 
 # ─────────────────────────────────────────────
 # ПОИСК АЛЬТЕРНАТИВ
@@ -457,3 +461,68 @@ def format_place_card(place: dict, nosology: str, adapted: bool) -> str:
     if place.get("notes"):
         text += f"\n💬 {place['notes']}\n"
     return text
+
+    # ─────────────────────────────────────────────
+# Геокодирование адреса → координаты
+# Используем Nominatim (бесплатно, без ключа)
+# ─────────────────────────────────────────────
+async def geocode_address(address: str) -> tuple[float | None, float | None]:
+    """
+    Преобразует текстовый адрес в координаты через Nominatim API.
+    Возвращает (lat, lon) или (None, None) если не удалось.
+    """
+    import httpx
+    query = address if "санкт-петербург" in address.lower() else f"{address}, Санкт-Петербург"
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={
+                    "q": query,
+                    "format": "json",
+                    "limit": 1,
+                    "countrycodes": "ru",
+                },
+                headers={"User-Agent": "AccessibilityBot/1.0"},
+                timeout=10,
+            )
+            results = resp.json()
+            if results:
+                return float(results[0]["lat"]), float(results[0]["lon"])
+    except Exception:
+        pass
+    return None, None
+
+
+# ─────────────────────────────────────────────
+# Поиск ближайших филиалов по названию организации
+# Используется когда точный адрес не найден
+# ─────────────────────────────────────────────
+async def find_nearest_by_name(
+    session: AsyncSession,
+    name_query: str,
+    nosology: str | None,
+    user_lat: float,
+    user_lon: float,
+    limit: int = 3
+) -> list[dict]:
+    """
+    Ищет все места где название содержит name_query,
+    сортирует по расстоянию от user_lat/user_lon.
+    Нозология не фильтруется — показываем все ближайшие филиалы.
+    """
+    norm = normalize_name(name_query)
+
+    result = await session.execute(
+        select(Place, Accessibility, Chain)
+        .join(Accessibility, Place.id == Accessibility.place_id)
+        .outerjoin(Chain, Place.chain_id == Chain.id)
+        .where(
+            or_(
+                func.lower(Place.name).contains(norm),
+                func.lower(Place.name).contains(name_query.lower()),
+            )
+        )
+    )
+    rows = result.all()
+    return _sort_by_distance(rows, user_lat, user_lon, limit)
