@@ -263,9 +263,6 @@ async def find_place(session: AsyncSession, name_query: str, address_query: str)
     street_name = extract_street_name(addr_tokens)
     house_number = extract_house_number(addr_tokens)
 
-    # ВРЕМЕННО — удалить после отладки
-    print(f"DEBUG: tokens={addr_tokens}, street='{street_name}', house='{house_number}'")
-
     # Получаем ВСЕ места из базы с их доступностью
     result = await session.execute(
         select(Place, Accessibility, Chain)
@@ -332,7 +329,6 @@ def _score_match(
         return 0
 
     # ── Проверка улицы с учётом вариантов числительных ──────────
-    # Генерируем варианты: "2-й муринский" и "второй муринский"
     if street_name and len(street_name) >= 3:
         street_variants = [street_name]
         alt_street = street_name
@@ -353,8 +349,18 @@ def _score_match(
                 street_found = True
                 break
 
+        # DEBUG — удалить после исправления
+        if "муринский" in place_addr_lower or "муринск" in place_addr_lower:
+            print(f"DEBUG STREET: name={place_name_lower[:20]!r}")
+            print(f"  street_name={street_name!r}")
+            print(f"  variants={street_variants!r}")
+            print(f"  place_addr={place_addr_lower!r}")
+            print(f"  street_found={street_found}")
+            print(f"  bytes street: {street_name.encode()}")
+            print(f"  bytes addr:   {place_addr_lower[:20].encode()}")
+
         if not street_found:
-            return 0  # улица не совпала — объект точно не тот
+            return 0
 
         score += 40
 
