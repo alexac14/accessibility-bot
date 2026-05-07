@@ -22,10 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 async def set_bot_commands(bot: Bot):
-    """
-    Устанавливает список команд — они отображаются в кнопке Menu
-    рядом с полем ввода в Telegram
-    """
     commands = [
         BotCommand(command="search",   description="🔍 Новый поиск"),
         BotCommand(command="nosology", description="♿ Сменить нозологию"),
@@ -41,11 +37,21 @@ async def main():
         raise ValueError("BOT_TOKEN не найден в .env файле!")
 
     bot = Bot(token=BOT_TOKEN, parse_mode=ParseMode.HTML)
-    dp = Dispatcher(storage=MemoryStorage())
+    dp  = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
-    # Устанавливаем команды меню при каждом запуске
     await set_bot_commands(bot)
+
+    # ── Строим граф доступности при старте ──────────────────────
+    logger.info("🔨 Строим граф доступности...")
+    try:
+        from db.base import AsyncSessionLocal
+        from services.graph_recommender import build_graph_from_db
+        async with AsyncSessionLocal() as session:
+            await build_graph_from_db(session)
+        logger.info("✅ Граф доступности построен")
+    except Exception as e:
+        logger.warning(f"⚠️  Граф не построен: {e} — бот работает без графа")
 
     logger.info("🤖 Бот запускается...")
     await bot.delete_webhook(drop_pending_updates=True)
