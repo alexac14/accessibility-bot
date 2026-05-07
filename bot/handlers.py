@@ -11,7 +11,7 @@ from services.recommender import (
     get_or_create_user, save_nosology, get_user_nosology,
     find_place, is_adapted, find_nearest_same_chain,
     find_nearest_any, format_place_card,
-    find_nearest_by_name, geocode_address
+    normalize_address, find_nearest_by_name, geocode_address
 )
 from bot.keyboards import (
     nosology_keyboard, alternatives_keyboard,
@@ -26,7 +26,7 @@ router = Router()
 # Состояния FSM
 # ─────────────────────────────────────────────
 class SearchStates(StatesGroup):
-    waiting_name    = State()
+    waiting_name = State()
     waiting_address = State()
 
 
@@ -67,18 +67,17 @@ async def cmd_start(message: Message, state: FSMContext):
             telegram_id=message.from_user.id,
             username=message.from_user.username
         )
+
+    # Это сообщение ПОКАЗЫВАЕТ постоянную клавиатуру над полем ввода
     await message.answer(
         "👋 Привет! Я помогу найти доступные места в Санкт-Петербурге.\n\n"
         "Кнопки <b>«🔍 Новый поиск»</b> и <b>«♿ Сменить нозологию»</b> "
-        "всегда доступны над клавиатурой.",
-        #"Сначала выбери свою нозологию 👇",
+        "всегда доступны над клавиатурой.\n\n"
+        "Сначала выбери свою нозологию 👇",
         parse_mode="HTML",
         reply_markup=main_menu_keyboard()
     )
-    await message.answer(
-        "Выбери нозологию:",
-        reply_markup=nosology_keyboard()
-    )
+    
 
 
 # ─────────────────────────────────────────────
@@ -163,10 +162,12 @@ async def cb_nosology(callback: CallbackQuery, state: FSMContext):
         "blind":      "Слабовидящий 👁",
         "deaf":       "Слабослышащий 👂",
     }
+    # Заменяем сообщение с выбором на подтверждение
     await callback.message.edit_text(
         f"✅ Нозология сохранена: <b>{nosology_names[nosology]}</b>",
         parse_mode="HTML"
     )
+    # Начинаем поиск — новым сообщением
     await state.set_state(SearchStates.waiting_name)
     await callback.message.answer(
         "Введи <b>название</b> организации.\n"
@@ -177,14 +178,15 @@ async def cb_nosology(callback: CallbackQuery, state: FSMContext):
 
 
 # ─────────────────────────────────────────────
-# Callback: новый поиск (inline-кнопка)
-# Убирает кнопки, текст результата остаётся в диалоге
+# Callback: новый поиск (inline-кнопка «Попробовать снова»)
+# Убирает кнопки, текст результата остаётся
 # ─────────────────────────────────────────────
 @router.callback_query(F.data == "new_search")
 async def cb_new_search(callback: CallbackQuery, state: FSMContext):
     async with AsyncSessionLocal() as session:
         nosology = await get_user_nosology(session, callback.from_user.id)
 
+    # Убираем только кнопки — результат поиска остаётся в диалоге
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -208,7 +210,7 @@ async def cb_change_nosology(callback: CallbackQuery, state: FSMContext):
 
 
 # ─────────────────────────────────────────────
-# FSM Шаг 1: получили название организации
+# FSM Шаг 1: получили название
 # ─────────────────────────────────────────────
 @router.message(SearchStates.waiting_name)
 async def got_name(message: Message, state: FSMContext):
@@ -231,7 +233,7 @@ async def got_name(message: Message, state: FSMContext):
 
 
 # ─────────────────────────────────────────────
-# FSM Шаг 2: получили адрес → ищем в базе
+# FSM Шаг 2: получили адрес → ищем
 # ─────────────────────────────────────────────
 @router.message(SearchStates.waiting_address)
 async def got_address(message: Message, state: FSMContext):
@@ -240,7 +242,7 @@ async def got_address(message: Message, state: FSMContext):
         await message.answer("Адрес слишком короткий. Попробуй ещё раз:")
         return
 
-    data     = await state.get_data()
+    data = await state.get_data()
     org_name = data.get("org_name", "")
     await state.clear()
 
@@ -259,9 +261,9 @@ async def got_address(message: Message, state: FSMContext):
         place = await find_place(session, org_name, address)
 
         if not place:
-            # Точный адрес не найден — ищем ближайшие филиалы этой организации
+            # Адрес не найден точно — но попробуем найти филиалы этой сети рядом
             async with AsyncSessionLocal() as session2:
-                nosology2  = await get_user_nosology(session2, message.from_user.id)
+                nosology2 = await get_user_nosology(session2, message.from_user.id)
                 user_lat, user_lon = await geocode_address(address)
                 nearby = []
                 if user_lat and user_lon:
@@ -293,7 +295,7 @@ async def got_address(message: Message, state: FSMContext):
                 )
             return
 
-        adapted   = is_adapted(place, nosology)
+        adapted = is_adapted(place, nosology)
         card_text = format_place_card(place, nosology, adapted)
 
         if adapted:
@@ -316,7 +318,8 @@ async def got_address(message: Message, state: FSMContext):
 
 
 # ─────────────────────────────────────────────
-# Callback: выбор типа альтернативы
+# Callback: выбор альтернативы
+# Поиск выполняется через граф доступности G=(V,E,W)
 # ─────────────────────────────────────────────
 @router.callback_query(F.data.startswith("alt:"))
 async def cb_alternatives(callback: CallbackQuery):
@@ -334,19 +337,31 @@ async def cb_alternatives(callback: CallbackQuery):
 
     searching_msg = await callback.message.answer("🔍 Ищу альтернативы...")
 
+    # Получаем нозологию пользователя
     async with AsyncSessionLocal() as session:
         nosology = await get_user_nosology(session, callback.from_user.id)
 
+    # ── Поиск через граф доступности ────────────────────────────
+    # Граф уже построен в памяти при старте бота.
+    # Запрос к БД не нужен — всё работает через вершины графа.
+    from services.graph_recommender import accessibility_graph
+
+    graph_ready = accessibility_graph._built
+
+    if graph_ready:
+        # Граф готов — используем его
         if alt_type == "chain" and chain_id > 0:
-            places = await find_nearest_same_chain(
-                session=session, chain_id=chain_id, nosology=nosology,
-                user_lat=lat, user_lon=lon, exclude_place_id=0, limit=3
+            # Поиск в подграфе H ⊆ G где chain_id совпадает
+            places = accessibility_graph.find_nearest_same_chain(
+                user_lat=lat, user_lon=lon,
+                chain_id=chain_id, nosology=nosology, limit=3
             )
             header = "🏢 Ближайшие адаптированные филиалы этой сети:"
         else:
-            places = await find_nearest_any(
-                session=session, category=category, nosology=nosology,
-                user_lat=lat, user_lon=lon, exclude_place_id=0, limit=3
+            # Поиск по всем вершинам категории c с nosology[n]=True
+            places = accessibility_graph.find_nearest_adapted(
+                user_lat=lat, user_lon=lon,
+                category=category, nosology=nosology, limit=3
             )
             category_names = {
                 "cafe":        "кафе",
@@ -361,6 +376,21 @@ async def cb_alternatives(callback: CallbackQuery):
                 "transport":   "автосервисы",
             }
             header = f"📍 Ближайшие адаптированные {category_names.get(category, 'места')}:"
+    else:
+        # Граф не построен — запасной вариант через БД
+        async with AsyncSessionLocal() as session:
+            if alt_type == "chain" and chain_id > 0:
+                places = await find_nearest_same_chain(
+                    session=session, chain_id=chain_id, nosology=nosology,
+                    user_lat=lat, user_lon=lon, exclude_place_id=0, limit=3
+                )
+                header = "🏢 Ближайшие адаптированные филиалы этой сети:"
+            else:
+                places = await find_nearest_any(
+                    session=session, category=category, nosology=nosology,
+                    user_lat=lat, user_lon=lon, exclude_place_id=0, limit=3
+                )
+                header = "📍 Ближайшие адаптированные места:"
 
     if not places:
         await searching_msg.edit_text(
@@ -384,14 +414,13 @@ async def cb_alternatives(callback: CallbackQuery):
     text += "Нажми на место, чтобы построить маршрут:"
 
     await searching_msg.edit_text(
-        text, parse_mode="HTML",
-        reply_markup=places_list_keyboard(places)
+        text, parse_mode="HTML", reply_markup=places_list_keyboard(places)
     )
     await callback.answer()
 
 
 # ─────────────────────────────────────────────
-# Callback: пользователь выбрал место из списка
+# Callback: выбрано конкретное место из списка
 # ─────────────────────────────────────────────
 @router.callback_query(F.data.startswith("show_route:"))
 async def cb_show_route(callback: CallbackQuery):
